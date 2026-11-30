@@ -751,6 +751,9 @@ FEEDS_URL_SUCCESS = "OK"
 # Fallback when `SCRAPEOPS_API_KEY` is unset and no user-agent has been
 # scraped. aiohttp's own default (`Python/3.12 aiohttp/3.9`) got every
 # Youtube feed throttled with 404/500 within an hour on 2026-08-22.
+# Largest file `net_io.get_bytes()` will download by default
+MAX_DOWNLOAD_BYTES = 15 * 1024 * 1024
+
 DEFAULT_USER_AGENTS = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36",

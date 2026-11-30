@@ -24,7 +24,7 @@ from PIL import Image
 
 from sausage_bot.util import datetime_handling
 from sausage_bot.util.args import args
-from sausage_bot.util import envs, db_helper, file_io, config, discord_commands
+from sausage_bot.util import envs, db_helper, file_io, config, discord_commands, net_io
 from sausage_bot.util.datetime_handling import get_dt
 from sausage_bot.util.l10n import _t
 from sausage_bot.util.logger import truncate_for_log
@@ -1000,7 +1000,7 @@ class Quotes(commands.Cog):
                 )
             )
             quote_insert_order += 1
-            imgs_in = get_imgs_to_db_format(_q_object)
+            imgs_in = await get_imgs_to_db_format(_q_object)
             if imgs_in:
                 imgs_to_db += imgs_in
         # Delete old comments
@@ -1806,40 +1806,77 @@ class Quotes(commands.Cog):
         await config.bot.wait_until_ready()
 
 
-def get_imgs_to_db_format(msg: discord.Message):
+async def get_imgs_to_db_format(msg: discord.Message):
     imgs_out = []
+    att_counter = 0
     if len(msg.attachments) > 0:
-        att_counter = 0
         for att in msg.attachments:
-            if att.url is not None and att.url != "":
-                if att.filename.split(".")[-1] in ["jpg", "png", "gif"]:
-                    logger.debug(f"Found attachment: {att.url}")
-                    att_counter += 1
-                    base_img = convert_img_to_b64(att.url)
-                    imgs_out.append((str(msg.id), att_counter, base_img))
-        return imgs_out
-    else:
-        return None
+            if att.url not in [None, ""] and att.filename.split(".")[-1] in [
+                "jpg",
+                "png",
+                "gif",
+            ]:
+                logger.debug(f"Found attachment: {att.url}")
+                att_counter += 1
+                base_img = convert_img_or_vids_to_b64(att.url)
+                imgs_out.append((str(msg.id), att_counter, base_img))
+    # Klipy gifs: Discord has already made an embed of the link, and the
+    # klipy page itself is behind a Cloudflare challenge for bots, so the
+    # embed is the way to the (mp4) file
+    for _emb in msg.embeds:
+        if not net_io.url_hostname_matches(_emb.url, "klipy.com"):
+            continue
+        media_url = (
+            _emb.video.proxy_url
+            or _emb.video.url
+            or _emb.image.proxy_url
+            or _emb.image.url
+            or _emb.thumbnail.proxy_url
+            or _emb.thumbnail.url
+        )
+        if not media_url:
+            logger.warning(f"The embed for `{_emb.url}` has no media to download")
+            continue
+        gif_dl = await net_io.get_bytes(str(media_url))
+        if gif_dl is None:
+            continue
+        base_img = convert_img_or_vids_to_b64(gif_dl)
+        if base_img is None:
+            continue
+        att_counter += 1
+        imgs_out.append((str(msg.id), att_counter, base_img))
+    return imgs_out
 
 
-def convert_img_to_b64(image_url: str) -> str | None:
+def convert_img_or_vids_to_b64(media_in: "str | bytes | BytesIO") -> str | None:
     """
-    Converts an image from a url to base64-string
+    Converts an image or video to a base64-string.
+
+    `media_in` is a url, or already downloaded `bytes`/`BytesIO` (e.g.
+    from `net_io.get_bytes()`). mp4 videos, like klipy gifs, are stored
+    as they are (see `convert_vid_to_b64`), other files are checked to be
+    valid images first.
     """
     try:
-        # Get image from url
-        response = requests.get(image_url, timeout=10)
-        response.raise_for_status()
+        if isinstance(media_in, BytesIO):
+            content = media_in.getvalue()
+        elif isinstance(media_in, (bytes, bytearray)):
+            content = bytes(media_in)
+        else:
+            # Get content from url
+            response = requests.get(media_in, timeout=10)
+            response.raise_for_status()
+            content = response.content
+
+        if is_mp4(content):
+            return convert_vid_to_b64(content)
 
         # Validate image
-        image_data = BytesIO(response.content)
-        with Image.open(image_data) as img:
+        with Image.open(BytesIO(content)) as img:
             img.verify()
 
         # Convert image to base64
-        image_data.seek(0)
-        base64_str = base64.b64encode(response.content).decode("utf-8")
-        return base64_str
+        return base64.b64encode(content).decode("utf-8")
 
     except requests.exceptions.RequestException as e:
         logger.error(f"Could not fetch URL: {e}")
@@ -1851,15 +1888,45 @@ def convert_img_to_b64(image_url: str) -> str | None:
     return None
 
 
+def is_mp4(data: bytes) -> bool:
+    "MP4 files have `ftyp` at byte 4-8"
+    return len(data) > 12 and data[4:8] == b"ftyp"
+
+
+def convert_vid_to_b64(video_in: "bytes | BytesIO") -> str | None:
+    """
+    Converts a downloaded video (e.g. a klipy gif, which is served as mp4)
+    to a base64-string. The video is stored as it is, not converted to a
+    gif. `video_in` is `bytes` or `BytesIO`, e.g. from `net_io.get_bytes()`.
+    """
+    try:
+        content = video_in.getvalue() if isinstance(video_in, BytesIO) else video_in
+        if not isinstance(content, (bytes, bytearray)) or not is_mp4(content):
+            logger.error("The data is not a valid mp4 video")
+            return None
+        return base64.b64encode(content).decode("utf-8")
+    except Exception as e:
+        logger.error(f"Unknown error: {e}")
+    return None
+
+
 def convert_b64_to_img_in_mem(b64string: str):
     """
-    Converts a base64-string to image file
+    Converts a base64-string to a file Discord can post. The file type
+    (mp4 video, gif or png) is found from the data itself.
     """
     try:
         image_data = base64.b64decode(b64string)
-        with BytesIO(image_data) as image_binary:
-            discord_file = discord.File(fp=image_binary, filename="image.png")
-            return discord_file
+        if is_mp4(image_data):
+            filename = "image.mp4"
+        elif image_data[:4] == b"GIF8":
+            filename = "image.gif"
+        else:
+            filename = "image.png"
+        # Not closed here: `discord.File` reads from it when the message is
+        # sent, which is after this function has returned
+        discord_file = discord.File(fp=BytesIO(image_data), filename=filename)
+        return discord_file
     except (binascii.Error, ValueError) as e:
         logger.error(f"Invalid Base64 string: {e}")
     except (IOError, SyntaxError) as e:
@@ -1895,7 +1962,7 @@ async def quote_add(interaction: discord.Interaction, message: discord.Message):
         # The modal timed out or was dismissed - do not save an empty quote
         return
     _uuid = str(uuid.uuid4())
-    content_rows, img_rows = build_quote_rows(_uuid, quotes_out)
+    content_rows, img_rows = await build_quote_rows(_uuid, quotes_out)
     await save_quote(
         guild_id=interaction.guild.id,
         quote_uuid=_uuid,
@@ -1948,7 +2015,7 @@ async def get_selected_msgs(
     return msgs_out
 
 
-def build_quote_rows(quote_uuid: str, msgs: list[discord.Message]) -> tuple:
+async def build_quote_rows(quote_uuid: str, msgs: list[discord.Message]) -> tuple:
     """
     Turn the selected messages into rows for `quote_content` and
     `quote_img`, in chronological order. Discord returns dropdown values
@@ -1957,6 +2024,7 @@ def build_quote_rows(quote_uuid: str, msgs: list[discord.Message]) -> tuple:
     """
     content_rows = []
     img_rows = []
+    KLIPY_RE = re.compile(r"https?://(?:[\w-]+\.)*klipy\.com/gifs/\S*", re.IGNORECASE)
     for content_order, _q in enumerate(sorted(msgs, key=lambda m: m.id)):
         content_rows.append(
             (
@@ -1964,12 +2032,12 @@ def build_quote_rows(quote_uuid: str, msgs: list[discord.Message]) -> tuple:
                 _q.id,
                 _q.author.id,
                 _q.author.name,
-                _q.clean_content,
+                KLIPY_RE.sub("", _q.clean_content).strip(),
                 content_order,
             )
         )
-        imgs_in = get_imgs_to_db_format(_q)
-        if imgs_in:
+        imgs_in = await get_imgs_to_db_format(_q)
+        if len(imgs_in) > 0:
             img_rows += imgs_in
     return content_rows, img_rows
 
@@ -2260,7 +2328,7 @@ async def start_quote_edit(interaction: discord.Interaction, suggest_uuid: str) 
     if len(quotes_out) == 0:
         # The modal timed out or was dismissed - keep the suggestion as is
         return
-    new_content_rows, new_img_rows = build_quote_rows(suggest_uuid, quotes_out)
+    new_content_rows, new_img_rows = await build_quote_rows(suggest_uuid, quotes_out)
     await db_helper.update_fields(
         template_info=envs.quote_suggest_db_schema,
         where=[("uuid", suggest_uuid)],
@@ -2373,7 +2441,7 @@ async def quote_suggest(interaction: discord.Interaction, message: discord.Messa
     if len(quotes_out) == 0:
         return
     _uuid = str(uuid.uuid4())
-    content_rows, img_rows = build_quote_rows(_uuid, quotes_out)
+    content_rows, img_rows = await build_quote_rows(_uuid, quotes_out)
     await post_suggestion(
         guild=interaction.guild,
         suggest_uuid=_uuid,

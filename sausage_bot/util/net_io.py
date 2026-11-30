@@ -55,7 +55,7 @@ def url_hostname_matches(url_in, domain):
     """
     try:
         hostname = urlparse(url_in).hostname
-    except (ValueError, AttributeError):
+    except ValueError, AttributeError:
         return False
     if not hostname:
         return False
@@ -80,29 +80,30 @@ async def fetch_random_user_agent():
         file_io.write_json(envs.TEMP_DIR / "headers.json", response.json())
 
 
+def get_random_user_agent():
+    """
+    A scraped user-agent, or a built-in one when there are none.
+
+    `SCRAPEOPS_API_KEY` is optional, and `fetch_random_user_agent()`
+    writes nothing without it, so the headers file is regularly
+    missing or empty. `file_io.read_json()` creates it as `{}` in
+    that case, which used to raise `KeyError: 'result'` here and get
+    reported as a url error by the caller's `except`.
+
+    Falling back to `None` left aiohttp announcing itself as
+    `Python/3.x aiohttp/x.y`, which Youtube throttles.
+    """
+    headers_file = envs.TEMP_DIR / "headers.json"
+    scraped = file_io.read_json(headers_file) or {}
+    results = scraped.get("result") or []
+    if not results:
+        logger.debug("No scraped user-agents available, using a built-in one")
+        return choice(envs.DEFAULT_USER_AGENTS)
+    return choice(results)["user-agent"]
+
+
 async def get_link(url=None, mock_file=None, status_out=None):
     "Get contents of requests object from a `url`"
-
-    def get_random_user_agent():
-        """
-        A scraped user-agent, or a built-in one when there are none.
-
-        `SCRAPEOPS_API_KEY` is optional, and `fetch_random_user_agent()`
-        writes nothing without it, so the headers file is regularly
-        missing or empty. `file_io.read_json()` creates it as `{}` in
-        that case, which used to raise `KeyError: 'result'` here and get
-        reported as a url error by the caller's `except`.
-
-        Falling back to `None` left aiohttp announcing itself as
-        `Python/3.x aiohttp/x.y`, which Youtube throttles.
-        """
-        headers_file = envs.TEMP_DIR / "headers.json"
-        scraped = file_io.read_json(headers_file) or {}
-        results = scraped.get("result") or []
-        if not results:
-            logger.debug("No scraped user-agents available, using a built-in one")
-            return choice(envs.DEFAULT_USER_AGENTS)
-        return choice(results)["user-agent"]
 
     if mock_file:
         logger.debug("Found mock file, returning it")
@@ -158,6 +159,70 @@ async def get_link(url=None, mock_file=None, status_out=None):
         # which is still 0 here - no response ever arrived - and callers
         # read that as a real HTTP status code.
         return None
+
+
+async def get_bytes(url=None, max_bytes=None, status_out=None):
+    """
+    Download the raw content of `url` as `bytes`, for binary files like
+    images, gifs and videos. `get_link()` is for text only.
+
+    `max_bytes`:    Give up (return None) if the file is larger than this.
+                    Defaults to `envs.MAX_DOWNLOAD_BYTES`.
+    `status_out`:   Return `{"status": int, "content": bytes | None,
+                    "content_type": str}` instead of just the bytes
+
+    Returns None when the url is unusable, the request fails, the status
+    is 4xx/5xx or the file is too large.
+    """
+    max_bytes = max_bytes or envs.MAX_DOWNLOAD_BYTES
+    url_status = 0
+    content_type = ""
+
+    def _result(content):
+        if status_out:
+            return {
+                "status": url_status,
+                "content": content,
+                "content_type": content_type,
+            }
+        return content
+
+    if type(url) is not str or url == "":
+        logger.error(f"Input `{url}` is not a proper URL. Check spelling.")
+        return _result(None)
+    if not re.search(r"^http(s)?\:", url):
+        url = f"https://{url}"
+    try:
+        headers = {"user-agent": get_random_user_agent()}
+        timeout = aiohttp.ClientTimeout(total=30)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, headers=headers) as resp:
+                url_status = resp.status
+                content_type = (
+                    resp.headers.get("Content-Type", "").split(";")[0].strip().lower()
+                )
+                logger.debug(f"Got status {url_status} ({content_type}) from `{url}`")
+                if 399 < int(url_status) < 600:
+                    logger.error(f"Got error code {url_status} for `{url}`")
+                    return _result(None)
+                if (resp.content_length or 0) > max_bytes:
+                    logger.error(
+                        f"`{url}` is too large ({resp.content_length} bytes, "
+                        f"max {max_bytes})"
+                    )
+                    return _result(None)
+                # Read in chunks so a missing/wrong Content-Length can't
+                # make us hold an arbitrarily large file in memory
+                data = bytearray()
+                async for chunk in resp.content.iter_chunked(64 * 1024):
+                    data.extend(chunk)
+                    if len(data) > max_bytes:
+                        logger.error(f"`{url}` is larger than {max_bytes} bytes")
+                        return _result(None)
+        return _result(bytes(data))
+    except Exception as e:
+        logger.error(f"Error when downloading `{url}`: ({url_status}) {e}")
+        return _result(None)
 
 
 def enclosure_is_media(tag):
@@ -868,7 +933,9 @@ async def parse(url: str = None, guild=None):
             logger.error(error_msg)
             return None
     elif PARSER == "vglive":
-        if not re.fullmatch(r'http?s:\/\/vglive\.vg\.no\/.*/(rapport|info|tabell|statistikk)', url):
+        if not re.fullmatch(
+            r"http?s:\/\/vglive\.vg\.no\/.*/(rapport|info|tabell|statistikk)", url
+        ):
             logger.error("The vglive url is not from a match page")
             return None
         try:
@@ -968,11 +1035,16 @@ async def parse_vglive(url_in=None, mock_in=None, mock_in_tv=None, guild=None):
         tv_json = json.loads(_tv_info)
     logger.debug(f"Got `tv_json`:\n{pformat(tv_json)}")
     teams = match_json["event"]["participantIds"]
-    logger.debug("Fant kamp mellom {} og {}".format(
-        match_json["participants"][str(teams[0])]["name"],
-        match_json["participants"][str(teams[1])]["name"]
-    ))
-    if "venue" in match_json["event"]["details"] and "name" in match_json["event"]["details"]["venue"]:
+    logger.debug(
+        "Fant kamp mellom {} og {}".format(
+            match_json["participants"][str(teams[0])]["name"],
+            match_json["participants"][str(teams[1])]["name"],
+        )
+    )
+    if (
+        "venue" in match_json["event"]["details"]
+        and "name" in match_json["event"]["details"]["venue"]
+    ):
         stadium = match_json["event"]["details"]["venue"]["name"]
     else:
         stadium = None
