@@ -49,6 +49,7 @@ def _msg(msg_id, author_id, author_name, content):
         author=SimpleNamespace(id=author_id, name=author_name),
         clean_content=content,
         attachments=[],
+        embeds=[],
     )
 
 
@@ -82,9 +83,9 @@ async def _count(schema):
     return len(await db_helper.get_output(schema, guild_id=GUILD))
 
 
-def test_build_quote_rows_keeps_selection_order():
+async def test_build_quote_rows_keeps_selection_order():
     msgs = [_msg(1, 10, "anna", "first"), _msg(2, 20, "bob", "second")]
-    content_rows, img_rows = quote.build_quote_rows("u-1", msgs)
+    content_rows, img_rows = await quote.build_quote_rows("u-1", msgs)
     assert content_rows == [
         ("u-1", 1, 10, "anna", "first", 0),
         ("u-1", 2, 20, "bob", "second", 1),
